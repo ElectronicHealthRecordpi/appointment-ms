@@ -1,0 +1,54 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Appointment {
+  id                      String                   @id @default(uuid())
+  patientId               String
+  doctorId                String
+  scheduleId              String
+  userId                  String?
+  appointmentDate         DateTime
+  startTime               String
+  endTime                 String
+  status                  AppointmentStatus        @default(PENDING)
+  reason                  String
+  notes                   String?
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  appointmentCancellation AppointmentCancellation?
+
+  @@index([patientId])
+  @@index([doctorId])
+  @@index([scheduleId])
+  @@index([userId])
+  @@index([doctorId, appointmentDate])
+  @@index([patientId, appointmentDate])
+}
+
+model AppointmentCancellation {
+  id            String      @id @default(uuid())
+  appointmentId String      @unique
+  appointment   Appointment @relation(fields: [appointmentId], references: [id])
+  cancelledBy   String
+  reason        String
+  cancelledAt   DateTime    @default(now())
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+}
