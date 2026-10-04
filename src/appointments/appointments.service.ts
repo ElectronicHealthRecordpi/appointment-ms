@@ -1,11 +1,12 @@
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { ClientProxy, RpcException } from '@nestjs/microservices';
-import { AppointmentStatus } from '@prisma/client';
+import { AppointmentStatus, ReferralStatus } from '@prisma/client';
 import { catchError, firstValueFrom } from 'rxjs';
 import { BasePrismaService } from 'src/common/base-prisma.service';
 import { PaginationDto } from 'src/common/dto/pagination.dto';
 import { NATS_SERVICE } from 'src/config/services';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
+import { RescheduleAppointmentDto } from './dto/reschedule-appointment.dto';
 import { UpdateAppointmentDto } from './dto/update-appointment.dto';
 
 /** Map JavaScript getUTCDay() → Prisma daysOfWeek enum values */
@@ -30,6 +31,62 @@ export class AppointmentsService extends BasePrismaService {
     // ─────────────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Emits a fire-and-forget NATS event for the notifications pipeline.
+     * Never throws: a notification failure must not break the business operation.
+     */
+    protected async emitEvent(pattern: any, payload: Record<string, any>): Promise<void> {
+        try {
+            await firstValueFrom(this.natsClient.emit(pattern, payload));
+        } catch (err) {
+            this.logger.warn(
+                `No se pudo emitir el evento ${JSON.stringify(pattern)}: ${err?.message ?? err}`,
+            );
+        }
+    }
+
+    /** Writes an entry to the appointment status audit log (inside a transaction). */
+    protected async logStatusChange(
+        tx: any,
+        appointmentId: string,
+        previousStatus: AppointmentStatus | null,
+        newStatus: AppointmentStatus,
+        changedBy?: string | null,
+    ): Promise<void> {
+        await tx.appointmentStatusLog.create({
+            data: {
+                appointmentId,
+                previousStatus,
+                newStatus,
+                changedBy: changedBy ?? null,
+            },
+        });
+    }
+
+    /**
+     * Keeps the linked referral status in sync with the appointment status.
+     * Referrals in a final state (REJECTED / ATTENDED / CANCELLED) are never overridden.
+     */
+    protected async syncReferralStatus(
+        tx: any,
+        appointmentId: string,
+        status: ReferralStatus,
+    ): Promise<void> {
+        await tx.referral.updateMany({
+            where: {
+                appointmentId,
+                status: {
+                    notIn: [
+                        ReferralStatus.REJECTED,
+                        ReferralStatus.ATTENDED,
+                        ReferralStatus.CANCELLED,
+                    ],
+                },
+            },
+            data: { status },
+        });
+    }
 
     /** Extract total UTC minutes from an ISO-8601 string (date or time). */
     private toUTCMinutes(isoString: string): number {
@@ -220,18 +277,24 @@ export class AppointmentsService extends BasePrismaService {
         // Patient duplicate
         await this.assertNoPatientConflict(patientId, doctorId, appointmentDate, startTime, endTime);
 
-        return this.appointment.create({
-            data: {
-                patientId,
-                doctorId,
-                scheduleId,
-                userId: userId ?? null,
-                appointmentDate: new Date(appointmentDate),
-                startTime,
-                endTime,
-                reason,
-                notes,
-            },
+        return this.$transaction(async (tx) => {
+            const appointment = await tx.appointment.create({
+                data: {
+                    patientId,
+                    doctorId,
+                    scheduleId,
+                    userId: userId ?? null,
+                    appointmentDate: new Date(appointmentDate),
+                    startTime,
+                    endTime,
+                    reason,
+                    notes,
+                },
+            });
+
+            await this.logStatusChange(tx, appointment.id, null, AppointmentStatus.PENDING, userId);
+
+            return appointment;
         });
     }
 
@@ -246,7 +309,7 @@ export class AppointmentsService extends BasePrismaService {
         await this.ensureExists(this.appointment, id, 'Cita');
         return this.appointment.findUnique({
             where: { id },
-            include: { appointmentCancellation: true },
+            include: { appointmentCancellation: true, referral: true },
         });
     }
 
@@ -338,7 +401,7 @@ export class AppointmentsService extends BasePrismaService {
     async findByPatient(patientId: string, dto: PaginationDto) {
         return this.findPaginated(this.appointment, dto.page, dto.limit, {
             where: { patientId },
-            include: { appointmentCancellation: true },
+            include: { appointmentCancellation: true, referral: true },
             orderBy: { appointmentDate: 'desc' },
         });
     }
@@ -346,7 +409,7 @@ export class AppointmentsService extends BasePrismaService {
     async findByDoctor(doctorId: string, dto: PaginationDto) {
         return this.findPaginated(this.appointment, dto.page, dto.limit, {
             where: { doctorId },
-            include: { appointmentCancellation: true },
+            include: { appointmentCancellation: true, referral: true },
             orderBy: { appointmentDate: 'desc' },
         });
     }
@@ -401,11 +464,20 @@ export class AppointmentsService extends BasePrismaService {
             });
         }
 
+        const normalizedSchedule = {
+            id: schedule.id,
+            dayOfWeek: schedule.dayOfWeek,
+            startTime: this.formatUTCTime(schedule.startTime),
+            endTime: this.formatUTCTime(schedule.endTime),
+            officeId: schedule.officeId,
+        };
+
         if (!schedule.isActive || schedule.isDeleted) {
             return {
                 available: false,
                 reason: 'El horario no está activo',
-                schedule,
+                schedule: normalizedSchedule,
+                date,
                 takenSlots: [],
             };
         }
@@ -415,7 +487,8 @@ export class AppointmentsService extends BasePrismaService {
             return {
                 available: false,
                 reason: `El horario opera los días ${schedule.dayOfWeek}; la fecha indicada es ${appointmentDay}`,
-                schedule,
+                schedule: normalizedSchedule,
+                date,
                 takenSlots: [],
             };
         }
@@ -438,13 +511,7 @@ export class AppointmentsService extends BasePrismaService {
 
         return {
             available: takenAppointments.length === 0,
-            schedule: {
-                id: schedule.id,
-                dayOfWeek: schedule.dayOfWeek,
-                startTime: this.formatUTCTime(schedule.startTime),
-                endTime: this.formatUTCTime(schedule.endTime),
-                officeId: schedule.officeId,
-            },
+            schedule: normalizedSchedule,
             date: day.toISOString().slice(0, 10),
             takenSlots: takenAppointments.map((a: any) => ({
                 appointmentId: a.id,
@@ -483,9 +550,13 @@ export class AppointmentsService extends BasePrismaService {
             });
         }
 
-        // Ownership check for PATIENT role
+        // Ownership check for PATIENT role: the requester must be the appointment's
+        // creator (userId) or the patient the appointment belongs to (patientId).
+        // The patientId clause covers referral appointments booked by a doctor.
         if (userRole === 'PATIENT' && requestingUserId) {
-            if (appointment.userId && appointment.userId !== requestingUserId) {
+            const isCreator = appointment.userId && appointment.userId === requestingUserId;
+            const isPatientOwner = appointment.patientId === requestingUserId;
+            if (!isCreator && !isPatientOwner) {
                 throw new RpcException({
                     status: HttpStatus.FORBIDDEN,
                     message: 'No tienes permiso para cancelar esta cita',
@@ -507,11 +578,14 @@ export class AppointmentsService extends BasePrismaService {
                 },
             });
 
+            await this.logStatusChange(tx, id, appointment.status, AppointmentStatus.CANCELLED, cancelledBy);
+            await this.syncReferralStatus(tx, id, ReferralStatus.CANCELLED);
+
             return updated;
         });
     }
 
-    async confirmAppointment(id: string) {
+    async confirmAppointment(id: string, changedBy?: string) {
         const appointment = await this.appointment.findUnique({ where: { id } });
 
         if (!appointment) {
@@ -528,13 +602,20 @@ export class AppointmentsService extends BasePrismaService {
             });
         }
 
-        return this.appointment.update({
-            where: { id },
-            data: { status: AppointmentStatus.CONFIRMED },
+        return this.$transaction(async (tx) => {
+            const updated = await tx.appointment.update({
+                where: { id },
+                data: { status: AppointmentStatus.CONFIRMED },
+            });
+
+            await this.logStatusChange(tx, id, appointment.status, AppointmentStatus.CONFIRMED, changedBy);
+            await this.syncReferralStatus(tx, id, ReferralStatus.CONFIRMED);
+
+            return updated;
         });
     }
 
-    async completeAppointment(id: string) {
+    async completeAppointment(id: string, changedBy?: string) {
         const appointment = await this.appointment.findUnique({ where: { id } });
 
         if (!appointment) {
@@ -558,9 +639,112 @@ export class AppointmentsService extends BasePrismaService {
             });
         }
 
-        return this.appointment.update({
-            where: { id },
-            data: { status: AppointmentStatus.COMPLETED },
+        return this.$transaction(async (tx) => {
+            const updated = await tx.appointment.update({
+                where: { id },
+                data: { status: AppointmentStatus.COMPLETED },
+            });
+
+            await this.logStatusChange(tx, id, appointment.status, AppointmentStatus.COMPLETED, changedBy);
+            await this.syncReferralStatus(tx, id, ReferralStatus.ATTENDED);
+
+            return updated;
         });
+    }
+
+    /**
+     * Reschedules an appointment (patient or staff). Reuses the same schedule /
+     * conflict validations as creation, resets the appointment to PENDING and,
+     * if it is linked to a referral, returns the referral to PENDING_CONFIRMATION
+     * so the specialist must re-confirm.
+     */
+    async rescheduleAppointment(
+        id: string,
+        dto: RescheduleAppointmentDto,
+        rescheduledBy: string,
+        requestingUserId?: string,
+        userRole?: string,
+    ) {
+        const existing = await this.appointment.findUnique({
+            where: { id },
+            include: { referral: true },
+        });
+
+        if (!existing) {
+            throw new RpcException({
+                status: HttpStatus.NOT_FOUND,
+                message: `Cita con ID ${id} no encontrada`,
+            });
+        }
+
+        if (existing.status === AppointmentStatus.CANCELLED) {
+            throw new RpcException({
+                status: HttpStatus.BAD_REQUEST,
+                message: 'No se puede reagendar una cita cancelada',
+            });
+        }
+
+        if (existing.status === AppointmentStatus.COMPLETED) {
+            throw new RpcException({
+                status: HttpStatus.BAD_REQUEST,
+                message: 'No se puede reagendar una cita que ya fue atendida',
+            });
+        }
+
+        // Ownership check for PATIENT role
+        if (userRole === 'PATIENT' && existing.patientId !== requestingUserId) {
+            throw new RpcException({
+                status: HttpStatus.FORBIDDEN,
+                message: 'No tienes permiso para reagendar esta cita',
+            });
+        }
+
+        const { scheduleId, appointmentDate, startTime, endTime } = dto;
+
+        if (new Date(appointmentDate) <= new Date()) {
+            throw new RpcException({
+                status: HttpStatus.BAD_REQUEST,
+                message: 'La fecha de la cita debe ser en el futuro',
+            });
+        }
+
+        // Same validation chain used when booking (doctor stays the same)
+        await this.fetchAndValidateSchedule(scheduleId, existing.doctorId, appointmentDate, startTime, endTime);
+        await this.assertNoConflict(existing.doctorId, appointmentDate, startTime, endTime, id);
+        await this.assertNoPatientConflict(existing.patientId, existing.doctorId, appointmentDate, startTime, endTime, id);
+
+        const updated = await this.$transaction(async (tx) => {
+            const appointment = await tx.appointment.update({
+                where: { id },
+                data: {
+                    scheduleId,
+                    appointmentDate: new Date(appointmentDate),
+                    startTime,
+                    endTime,
+                    status: AppointmentStatus.PENDING,
+                    // The reminder belongs to the old date; a new one must be sent
+                    reminderSentAt: null,
+                },
+            });
+
+            await this.logStatusChange(tx, id, existing.status, AppointmentStatus.PENDING, rescheduledBy);
+            await this.syncReferralStatus(tx, id, ReferralStatus.PENDING_CONFIRMATION);
+
+            return appointment;
+        });
+
+        if (existing.referral) {
+            await this.emitEvent('referral.rescheduled', {
+                referralId: existing.referral.id,
+                appointmentId: id,
+                specialistId: existing.referral.specialistId,
+                patientId: existing.patientId,
+                appointmentDate,
+                startTime,
+                endTime,
+            });
+        }
+
+        return updated;
     }
 }

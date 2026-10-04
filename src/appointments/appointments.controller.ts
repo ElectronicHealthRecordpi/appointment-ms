@@ -2,6 +2,7 @@ import { Controller } from '@nestjs/common';
 import { MessagePattern, Payload } from '@nestjs/microservices';
 import { AppointmentsService } from './appointments.service';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
+import { RescheduleAppointmentDto } from './dto/reschedule-appointment.dto';
 import { UpdateAppointmentDto } from './dto/update-appointment.dto';
 import { PaginationDto } from 'src/common/dto/pagination.dto';
 
@@ -84,12 +85,32 @@ export class AppointmentsController {
     }
 
     @MessagePattern({ cmd: 'confirm-appointment' })
-    confirmAppointment(@Payload('id') id: string) {
-        return this.appointmentsService.confirmAppointment(id);
+    confirmAppointment(@Payload() data: { id: string; changedBy?: string }) {
+        return this.appointmentsService.confirmAppointment(data.id, data.changedBy);
     }
 
     @MessagePattern({ cmd: 'complete-appointment' })
-    completeAppointment(@Payload('id') id: string) {
-        return this.appointmentsService.completeAppointment(id);
+    completeAppointment(@Payload() data: { id: string; changedBy?: string }) {
+        return this.appointmentsService.completeAppointment(data.id, data.changedBy);
+    }
+
+    @MessagePattern({ cmd: 'reschedule-appointment' })
+    rescheduleAppointment(
+        @Payload()
+        data: {
+            id: string;
+            rescheduledBy: string;
+            requestingUserId?: string;
+            userRole?: string;
+        } & RescheduleAppointmentDto,
+    ) {
+        const { id, rescheduledBy, requestingUserId, userRole, ...dto } = data;
+        return this.appointmentsService.rescheduleAppointment(
+            id,
+            dto,
+            rescheduledBy,
+            requestingUserId,
+            userRole,
+        );
     }
 }

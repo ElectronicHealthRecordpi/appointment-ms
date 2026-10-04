@@ -24,9 +24,12 @@ model Appointment {
   status                  AppointmentStatus        @default(PENDING)
   reason                  String
   notes                   String?
+  reminderSentAt          DateTime?
   createdAt               DateTime                 @default(now())
   updatedAt               DateTime                 @updatedAt
   appointmentCancellation AppointmentCancellation?
+  referral                Referral?
+  statusLogs              AppointmentStatusLog[]
 
   @@index([patientId])
   @@index([doctorId])
@@ -45,10 +48,56 @@ model AppointmentCancellation {
   cancelledAt   DateTime    @default(now())
 }
 
+model AppointmentStatusLog {
+  id             String             @id @default(uuid())
+  appointmentId  String
+  appointment    Appointment        @relation(fields: [appointmentId], references: [id])
+  previousStatus AppointmentStatus?
+  newStatus      AppointmentStatus
+  changedBy      String?
+  changedAt      DateTime           @default(now())
+
+  @@index([appointmentId])
+}
+
+model Referral {
+  id                   String         @id @default(uuid())
+  patientId            String
+  referringDoctorId    String
+  specialistId         String
+  specialtyId          String
+  reason               String
+  presumptiveDiagnosis String?
+  referralDate         DateTime       @default(now())
+  appointmentId        String         @unique
+  appointment          Appointment    @relation(fields: [appointmentId], references: [id])
+  originReferralId     String?
+  originReferral       Referral?      @relation("ReferralChain", fields: [originReferralId], references: [id])
+  chainedReferrals     Referral[]     @relation("ReferralChain")
+  status               ReferralStatus @default(PENDING_CONFIRMATION)
+  rejectionReason      String?
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+
+  @@index([patientId])
+  @@index([referringDoctorId])
+  @@index([specialistId])
+  @@index([specialtyId])
+}
+
 enum AppointmentStatus {
   PENDING
   CONFIRMED
   CANCELLED
   COMPLETED
   NO_SHOW
+}
+
+enum ReferralStatus {
+  PENDING_CONFIRMATION
+  CONFIRMED
+  REJECTED
+  RESCHEDULED
+  ATTENDED
+  CANCELLED
 }
