@@ -747,4 +747,32 @@ export class AppointmentsService extends BasePrismaService {
 
         return updated;
     }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Care relationship — a patient and a doctor are related when they share at
+    // least one appointment that was not cancelled (referrals also create one).
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    async careRelationshipExists(patientId: string, doctorId: string) {
+        if (!patientId || !doctorId) return { exists: false };
+        const found = await this.appointment.findFirst({
+            where: { patientId, doctorId, status: { not: AppointmentStatus.CANCELLED } },
+            select: { id: true },
+        });
+        return { exists: !!found };
+    }
+
+    async careRelationshipContacts(profileId: string, role: 'PATIENT' | 'DOCTOR') {
+        if (!profileId || (role !== 'PATIENT' && role !== 'DOCTOR')) return { contactIds: [] };
+        const counterpart = role === 'PATIENT' ? 'doctorId' : 'patientId';
+        const rows = await this.appointment.findMany({
+            where: {
+                [role === 'PATIENT' ? 'patientId' : 'doctorId']: profileId,
+                status: { not: AppointmentStatus.CANCELLED },
+            },
+            select: { patientId: true, doctorId: true },
+            distinct: [counterpart],
+        });
+        return { contactIds: rows.map((r) => r[counterpart]) };
+    }
 }

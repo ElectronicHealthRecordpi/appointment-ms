@@ -113,4 +113,16 @@ export class AppointmentsController {
             userRole,
         );
     }
+
+    // ── Care relationship (used by chat-ms messaging authorization) ─────────────
+
+    @MessagePattern({ cmd: 'care-relationship.exists' })
+    careRelationshipExists(@Payload() data: { patientId: string; doctorId: string }) {
+        return this.appointmentsService.careRelationshipExists(data.patientId, data.doctorId);
+    }
+
+    @MessagePattern({ cmd: 'care-relationship.contacts' })
+    careRelationshipContacts(@Payload() data: { profileId: string; role: 'PATIENT' | 'DOCTOR' }) {
+        return this.appointmentsService.careRelationshipContacts(data.profileId, data.role);
+    }
 }
